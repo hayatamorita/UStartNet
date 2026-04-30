@@ -49,6 +49,20 @@ Rectangular plate with a central circular hole:
 python3 src/ustar_single_plate.py --hole
 ```
 
+Fig. 13 Test 40-like random-hole plate:
+
+```bash
+python3 src/ustar_single_plate.py \
+  --geometry-preset test40 \
+  --hole-element plane183 \
+  --output-prefix outputs/test40/test40
+```
+
+The `test40` preset is an approximate initial geometry read from the paper
+figure: `L=35 mm`, `H=27 mm`, `hole_center=(20, 9.5) mm`, and
+`hole_radius=5.5 mm`. Override any value with `--L`, `--H`, `--hole-cx`,
+`--hole-cy`, or `--hole-radius`.
+
 For hole meshes, `--hole` uses a pure-Python PLANE183-like Q8 quadratic
 quadrilateral by default. This does not call Ansys; it uses the same FEM code in
 this repository. Use `--hole-element q4` to force the previous 4-node element.

@@ -30,6 +30,20 @@ from scipy.sparse.linalg import MatrixRankWarning, splu, spsolve
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
 
+# Approximate geometry read from Fig. 13 Test 40 of Zhao et al. (2020).
+# The paper figure shows a homogeneous rectangular plate with one random
+# circular hole. The exact dataset parameter file is not included in the
+# paper, so this preset is a practical initial geometry, not an exact copy.
+TEST40_PRESET = {
+    "L": 35.0,
+    "H": 27.0,
+    "hole_cx": 20.0,
+    "hole_cy": 9.5,
+    "hole_radius": 5.5,
+    "hole_radial_layers": 12,
+    "hole_circumferential_divisions": 128,
+}
+
 
 def create_rect_mesh(L: float, H: float, nx: int, ny: int):
     """Create a structured rectangular Q4 mesh.
@@ -1490,13 +1504,43 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run 2D plane-stress Q4 FEM and approximate U* path visualization "
-            "for a rectangular plate, optionally with a central circular hole."
+            "for a rectangular plate, optionally with a circular hole."
         )
     )
-    parser.add_argument("--L", type=float, default=1.0, help="Plate length.")
-    parser.add_argument("--H", type=float, default=1.0, help="Plate height.")
-    parser.add_argument("--nx", type=int, default=20, help="Solid-plate x elements.")
-    parser.add_argument("--ny", type=int, default=20, help="Solid-plate y elements.")
+    parser.add_argument(
+        "--geometry-preset",
+        choices=("solid", "central-hole", "test40"),
+        default="solid",
+        help=(
+            "Geometry preset. 'test40' approximates Fig. 13 Test 40 from "
+            "Zhao et al. (2020): a 35 x 27 mm plate with an off-center "
+            "circular hole."
+        ),
+    )
+    parser.add_argument(
+        "--L",
+        type=float,
+        default=None,
+        help="Plate length. Overrides the selected geometry preset.",
+    )
+    parser.add_argument(
+        "--H",
+        type=float,
+        default=None,
+        help="Plate height. Overrides the selected geometry preset.",
+    )
+    parser.add_argument(
+        "--nx",
+        type=int,
+        default=None,
+        help="Solid-plate x elements. Defaults to 20 for solid plates.",
+    )
+    parser.add_argument(
+        "--ny",
+        type=int,
+        default=None,
+        help="Solid-plate y elements. Defaults to 20 for solid plates.",
+    )
     parser.add_argument("--E", type=float, default=210e9, help="Young's modulus.")
     parser.add_argument("--nu", type=float, default=0.3, help="Poisson's ratio.")
     parser.add_argument("--thickness", type=float, default=1.0, help="Plate thickness.")
@@ -1506,36 +1550,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--hole",
         action="store_true",
-        help="Use a rectangular plate with a circular hole.",
+        help="Backward-compatible alias for --geometry-preset central-hole.",
     )
     parser.add_argument(
         "--hole-radius",
         type=float,
-        default=0.18,
-        help="Circular hole radius when --hole is used.",
+        default=None,
+        help="Circular hole radius. Overrides the selected geometry preset.",
     )
     parser.add_argument(
         "--hole-cx",
         type=float,
         default=None,
-        help="Hole center x. Defaults to L/2.",
+        help="Hole center x. Overrides the selected geometry preset.",
     )
     parser.add_argument(
         "--hole-cy",
         type=float,
         default=None,
-        help="Hole center y. Defaults to H/2.",
+        help="Hole center y. Overrides the selected geometry preset.",
     )
     parser.add_argument(
         "--hole-radial-layers",
         type=int,
-        default=12,
+        default=None,
         help="Number of radial element layers around the hole.",
     )
     parser.add_argument(
         "--hole-circumferential-divisions",
         type=int,
-        default=96,
+        default=None,
         help="Number of angular divisions around the circular hole.",
     )
     parser.add_argument(
@@ -1592,7 +1636,94 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _output_filenames(output_prefix: str | None, use_hole: bool):
+def _default_if_none(value, default):
+    """Return default when a CLI option was not supplied."""
+    return default if value is None else value
+
+
+def resolve_geometry_parameters(args: argparse.Namespace) -> dict:
+    """Resolve CLI arguments into one concrete geometry configuration."""
+    preset = args.geometry_preset
+    if args.hole and preset == "solid":
+        preset = "central-hole"
+
+    if preset == "test40":
+        L = float(_default_if_none(args.L, TEST40_PRESET["L"]))
+        H = float(_default_if_none(args.H, TEST40_PRESET["H"]))
+        hole_center = (
+            float(_default_if_none(args.hole_cx, TEST40_PRESET["hole_cx"])),
+            float(_default_if_none(args.hole_cy, TEST40_PRESET["hole_cy"])),
+        )
+        hole_radius = float(
+            _default_if_none(args.hole_radius, TEST40_PRESET["hole_radius"])
+        )
+        hole_radial_layers = int(
+            _default_if_none(
+                args.hole_radial_layers,
+                TEST40_PRESET["hole_radial_layers"],
+            )
+        )
+        hole_circumferential_divisions = int(
+            _default_if_none(
+                args.hole_circumferential_divisions,
+                TEST40_PRESET["hole_circumferential_divisions"],
+            )
+        )
+        return {
+            "preset": preset,
+            "output_case": "test40",
+            "use_hole": True,
+            "L": L,
+            "H": H,
+            "nx": int(_default_if_none(args.nx, 20)),
+            "ny": int(_default_if_none(args.ny, 20)),
+            "hole_center": hole_center,
+            "hole_radius": hole_radius,
+            "hole_radial_layers": hole_radial_layers,
+            "hole_circumferential_divisions": hole_circumferential_divisions,
+        }
+
+    L = float(_default_if_none(args.L, 1.0))
+    H = float(_default_if_none(args.H, 1.0))
+    nx = int(_default_if_none(args.nx, 20))
+    ny = int(_default_if_none(args.ny, 20))
+
+    if preset == "central-hole":
+        return {
+            "preset": preset,
+            "output_case": "hole",
+            "use_hole": True,
+            "L": L,
+            "H": H,
+            "nx": nx,
+            "ny": ny,
+            "hole_center": (
+                float(_default_if_none(args.hole_cx, 0.5 * L)),
+                float(_default_if_none(args.hole_cy, 0.5 * H)),
+            ),
+            "hole_radius": float(_default_if_none(args.hole_radius, 0.18)),
+            "hole_radial_layers": int(_default_if_none(args.hole_radial_layers, 12)),
+            "hole_circumferential_divisions": int(
+                _default_if_none(args.hole_circumferential_divisions, 96)
+            ),
+        }
+
+    return {
+        "preset": preset,
+        "output_case": "solid",
+        "use_hole": False,
+        "L": L,
+        "H": H,
+        "nx": nx,
+        "ny": ny,
+        "hole_center": None,
+        "hole_radius": None,
+        "hole_radial_layers": None,
+        "hole_circumferential_divisions": None,
+    }
+
+
+def _output_filenames(output_prefix: str | None, output_case: str):
     """Return result and plot filenames."""
     if output_prefix:
         prefix = Path(output_prefix)
@@ -1604,7 +1735,17 @@ def _output_filenames(output_prefix: str | None, use_hole: bool):
             f"{prefix}_ustar_path.png",
         )
 
-    if use_hole:
+    if output_case == "test40":
+        output_dir = OUTPUT_DIR / "test40"
+        return (
+            str(output_dir / "test40.npz"),
+            str(output_dir / "test40_displacement_norm.png"),
+            str(output_dir / "test40_von_mises.png"),
+            str(output_dir / "test40_ustar_field.png"),
+            str(output_dir / "test40_ustar_path.png"),
+        )
+
+    if output_case == "hole":
         output_dir = OUTPUT_DIR / "hole"
         return (
             str(output_dir / "result_plate_with_hole.npz"),
@@ -1642,10 +1783,11 @@ def _candidate_nodes_from_stride(
 def main() -> None:
     """Run one plate FEM and approximate U* analysis."""
     args = parse_args()
-    L = args.L
-    H = args.H
-    nx = args.nx
-    ny = args.ny
+    geometry = resolve_geometry_parameters(args)
+    L = geometry["L"]
+    H = geometry["H"]
+    nx = geometry["nx"]
+    ny = geometry["ny"]
     E = args.E
     nu = args.nu
     thickness = args.thickness
@@ -1658,17 +1800,13 @@ def main() -> None:
         von_mises_plot,
         ustar_plot,
         ustar_path_plot,
-    ) = _output_filenames(args.output_prefix, args.hole)
+    ) = _output_filenames(args.output_prefix, geometry["output_case"])
 
-    hole_center = None
-    hole_radius = None
+    use_hole = geometry["use_hole"]
+    hole_center = geometry["hole_center"]
+    hole_radius = geometry["hole_radius"]
     mesh_kind = "solid"
-    if args.hole:
-        hole_center = (
-            0.5 * L if args.hole_cx is None else args.hole_cx,
-            0.5 * H if args.hole_cy is None else args.hole_cy,
-        )
-        hole_radius = args.hole_radius
+    if use_hole:
         hole_element_order = 1 if args.hole_element == "q4" else 2
         mesh_kind = (
             "circular_hole_q4"
@@ -1680,8 +1818,8 @@ def main() -> None:
             H,
             hole_center,
             hole_radius,
-            args.hole_radial_layers,
-            args.hole_circumferential_divisions,
+            geometry["hole_radial_layers"],
+            geometry["hole_circumferential_divisions"],
             hole_element_order,
         )
     else:
@@ -1713,7 +1851,7 @@ def main() -> None:
 
     ustar = compute_ustar_naive(K, F, fixed_dofs, U, candidate_nodes)
     ustar_for_plot = np.nan_to_num(ustar, nan=0.0)
-    max_load_paths = args.max_load_paths if args.max_load_paths > 0 else (2 if args.hole else 1)
+    max_load_paths = args.max_load_paths if args.max_load_paths > 0 else (2 if use_hole else 1)
     ustar_path_points, ustar_path_nodes = trace_ustar_load_path(
         nodes,
         elements,
@@ -1797,9 +1935,15 @@ def main() -> None:
         ustar_max = np.nan
 
     print("\nAnalysis finished")
+    print(f"  Geometry preset      : {geometry['preset']}")
     print(f"  Mesh kind            : {mesh_kind}")
-    if args.hole:
+    if use_hole:
         print(f"  Hole center / radius : {hole_center} / {hole_radius}")
+        print(
+            "  Hole mesh layers/div : "
+            f"{geometry['hole_radial_layers']} / "
+            f"{geometry['hole_circumferential_divisions']}"
+        )
     print(f"  Number of nodes      : {nodes.shape[0]}")
     print(f"  Number of elements   : {elements.shape[0]}")
     print(f"  Load node            : {load_node}")
