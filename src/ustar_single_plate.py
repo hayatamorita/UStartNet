@@ -1,8 +1,10 @@
 """2D plane-stress FEM and approximate U* analysis for a rectangular plate.
 
-This script builds a Q4 finite-element model of a rectangular plate, solves
-linear static plane-stress elasticity, computes nodal stress fields, evaluates a
-simple U* index proxy, saves results to NumPy format, and writes PNG plots.
+This script builds a quadrilateral finite-element model of a rectangular plate,
+solves linear static plane-stress elasticity, computes nodal stress fields,
+evaluates a simple U* index proxy, saves results to NumPy format, and writes
+PNG plots. Solid plates use Q4 elements by default; circular-hole plates can use
+a PLANE183-like Q8 element implemented directly in Python.
 """
 
 from __future__ import annotations
@@ -18,8 +20,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.tri as mtri
 import numpy as np
+from scipy import ndimage
+from scipy.interpolate import RectBivariateSpline
+from scipy.optimize import brentq, minimize_scalar
 from scipy.sparse import coo_matrix, csr_matrix
-from scipy.sparse.linalg import MatrixRankWarning, spsolve
+from scipy.sparse.linalg import MatrixRankWarning, splu, spsolve
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +86,21 @@ def _ray_rectangle_intersection(
     return center + min(positive) * direction
 
 
+def _ring_point(
+    center: np.ndarray,
+    hole_radius: float,
+    L: float,
+    H: float,
+    radial_fraction: float,
+    angle: float,
+) -> np.ndarray:
+    """Return a point on an interpolated radial ring of the hole mesh."""
+    direction = np.array([np.cos(angle), np.sin(angle)], dtype=float)
+    inner_point = center + hole_radius * direction
+    outer_point = _ray_rectangle_intersection(center, direction, L, H)
+    return (1.0 - radial_fraction) * inner_point + radial_fraction * outer_point
+
+
 def create_circular_hole_mesh(
     L: float,
     H: float,
@@ -88,13 +108,15 @@ def create_circular_hole_mesh(
     hole_radius: float,
     n_radial: int,
     n_circumferential: int,
+    element_order: int = 2,
 ):
-    """Create a Q4 mesh for a rectangular plate with a central circular hole.
+    """Create a quadrilateral mesh for a plate with a central circular hole.
 
-    The inner boundary nodes are placed on the exact circle. Because this is a
-    standard isoparametric Q4 mesh with straight element edges, the circular
-    boundary is represented by a many-sided polygon whose vertices lie exactly
-    on the requested circle.
+    element_order=1 creates Q4 elements. element_order=2 creates 8-node
+    quadratic serendipity quads, which are used here as a PLANE183-like
+    pure-Python approximation for hole meshes. This is not Ansys PLANE183
+    itself; it only matches the relevant 8-node quadratic displacement behavior
+    for this 2D plane-stress implementation.
     """
     if n_radial < 1:
         raise ValueError("n_radial must be at least 1.")
@@ -116,30 +138,72 @@ def create_circular_hole_mesh(
             "from the hole center to the outer boundary."
         )
 
+    if element_order not in (1, 2):
+        raise ValueError("element_order must be 1 for Q4 or 2 for Q8.")
+
     angles = np.linspace(0.0, 2.0 * np.pi, n_circumferential, endpoint=False)
-    directions = np.column_stack([np.cos(angles), np.sin(angles)])
-    outer_points = np.array(
-        [_ray_rectangle_intersection(center, direction, L, H) for direction in directions]
-    )
-    inner_points = center + hole_radius * directions
+    angle_step = 2.0 * np.pi / n_circumferential
 
     nodes = []
     for radial_idx in range(n_radial + 1):
         s = radial_idx / n_radial
-        ring = (1.0 - s) * inner_points + s * outer_points
+        ring = np.array(
+            [
+                _ring_point(center, hole_radius, L, H, s, angle)
+                for angle in angles
+            ],
+            dtype=float,
+        )
         nodes.extend(ring.tolist())
 
+    corner_index = np.arange((n_radial + 1) * n_circumferential, dtype=int).reshape(
+        n_radial + 1,
+        n_circumferential,
+    )
     elements = []
+    midpoint_nodes: dict[tuple[int, int], int] = {}
+
+    def add_midpoint(
+        node_a: int,
+        node_b: int,
+        radial_fraction: float,
+        angle: float,
+    ) -> int:
+        key = tuple(sorted((int(node_a), int(node_b))))
+        if key in midpoint_nodes:
+            return midpoint_nodes[key]
+
+        node_id = len(nodes)
+        midpoint_nodes[key] = node_id
+        nodes.append(
+            _ring_point(center, hole_radius, L, H, radial_fraction, angle).tolist()
+        )
+        return node_id
+
     for radial_idx in range(n_radial):
-        inner_offset = radial_idx * n_circumferential
-        outer_offset = (radial_idx + 1) * n_circumferential
+        s_inner = radial_idx / n_radial
+        s_outer = (radial_idx + 1) / n_radial
+        s_mid = (radial_idx + 0.5) / n_radial
         for theta_idx in range(n_circumferential):
             next_theta_idx = (theta_idx + 1) % n_circumferential
-            n1 = inner_offset + theta_idx
-            n2 = outer_offset + theta_idx
-            n3 = outer_offset + next_theta_idx
-            n4 = inner_offset + next_theta_idx
-            elements.append([n1, n2, n3, n4])
+            theta = angles[theta_idx]
+            theta_next = angles[next_theta_idx]
+            theta_mid = theta + 0.5 * angle_step
+
+            n1 = int(corner_index[radial_idx, theta_idx])
+            n2 = int(corner_index[radial_idx + 1, theta_idx])
+            n3 = int(corner_index[radial_idx + 1, next_theta_idx])
+            n4 = int(corner_index[radial_idx, next_theta_idx])
+
+            if element_order == 1:
+                elements.append([n1, n2, n3, n4])
+                continue
+
+            n5 = add_midpoint(n1, n2, s_mid, theta)
+            n6 = add_midpoint(n2, n3, s_outer, theta_mid)
+            n7 = add_midpoint(n3, n4, s_mid, theta_next)
+            n8 = add_midpoint(n4, n1, s_inner, theta_mid)
+            elements.append([n1, n2, n3, n4, n5, n6, n7, n8])
 
     return np.asarray(nodes, dtype=float), np.asarray(elements, dtype=int)
 
@@ -189,9 +253,66 @@ def shape_Q4(xi: float, eta: float):
     return N, dN_dxi
 
 
-def _b_matrix_Q4(coords: np.ndarray, xi: float, eta: float):
+def shape_Q8(xi: float, eta: float):
+    """Return Q8 serendipity shape functions and natural derivatives.
+
+    Node order is corner nodes 1-4 followed by midside nodes on edges
+    1-2, 2-3, 3-4, and 4-1.
+    """
+    N = np.array(
+        [
+            -0.25 * (1.0 - xi) * (1.0 - eta) * (1.0 + xi + eta),
+            -0.25 * (1.0 + xi) * (1.0 - eta) * (1.0 - xi + eta),
+            -0.25 * (1.0 + xi) * (1.0 + eta) * (1.0 - xi - eta),
+            -0.25 * (1.0 - xi) * (1.0 + eta) * (1.0 + xi - eta),
+            0.5 * (1.0 - xi**2) * (1.0 - eta),
+            0.5 * (1.0 + xi) * (1.0 - eta**2),
+            0.5 * (1.0 - xi**2) * (1.0 + eta),
+            0.5 * (1.0 - xi) * (1.0 - eta**2),
+        ],
+        dtype=float,
+    )
+
+    dN_dxi = np.array(
+        [
+            [
+                0.25 * (1.0 - eta) * (2.0 * xi + eta),
+                0.25 * (1.0 - xi) * (xi + 2.0 * eta),
+            ],
+            [
+                0.25 * (1.0 - eta) * (2.0 * xi - eta),
+                0.25 * (1.0 + xi) * (-xi + 2.0 * eta),
+            ],
+            [
+                0.25 * (1.0 + eta) * (2.0 * xi + eta),
+                0.25 * (1.0 + xi) * (xi + 2.0 * eta),
+            ],
+            [
+                0.25 * (1.0 + eta) * (2.0 * xi - eta),
+                0.25 * (1.0 - xi) * (-xi + 2.0 * eta),
+            ],
+            [-xi * (1.0 - eta), -0.5 * (1.0 - xi**2)],
+            [0.5 * (1.0 - eta**2), -(1.0 + xi) * eta],
+            [-xi * (1.0 + eta), 0.5 * (1.0 - xi**2)],
+            [-0.5 * (1.0 - eta**2), -(1.0 - xi) * eta],
+        ],
+        dtype=float,
+    )
+    return N, dN_dxi
+
+
+def _shape_functions(coords: np.ndarray, xi: float, eta: float):
+    """Return shape functions for the supported quadrilateral element."""
+    if coords.shape[0] == 4:
+        return shape_Q4(xi, eta)
+    if coords.shape[0] == 8:
+        return shape_Q8(xi, eta)
+    raise ValueError("Only 4-node Q4 and 8-node Q8 elements are supported.")
+
+
+def _b_matrix(coords: np.ndarray, xi: float, eta: float):
     """Return the strain-displacement matrix and Jacobian determinant."""
-    _, dN_dxi = shape_Q4(xi, eta)
+    _, dN_dxi = _shape_functions(coords, xi, eta)
 
     # J = [[dx/dxi, dx/deta], [dy/dxi, dy/deta]].
     # With row-vector derivatives: [dN/dx, dN/dy] = [dN/dxi, dN/deta] inv(J).
@@ -202,8 +323,9 @@ def _b_matrix_Q4(coords: np.ndarray, xi: float, eta: float):
 
     dN_dx = dN_dxi @ np.linalg.inv(jacobian)
 
-    B = np.zeros((3, 8), dtype=float)
-    for a in range(4):
+    n_element_node = coords.shape[0]
+    B = np.zeros((3, 2 * n_element_node), dtype=float)
+    for a in range(n_element_node):
         dN_dx_a = dN_dx[a, 0]
         dN_dy_a = dN_dx[a, 1]
         col = 2 * a
@@ -213,6 +335,13 @@ def _b_matrix_Q4(coords: np.ndarray, xi: float, eta: float):
         B[2, col + 1] = dN_dx_a
 
     return B, det_j
+
+
+def _b_matrix_Q4(coords: np.ndarray, xi: float, eta: float):
+    """Return the Q4 strain-displacement matrix and Jacobian determinant."""
+    if coords.shape[0] != 4:
+        raise ValueError("_b_matrix_Q4 expects a 4-node element.")
+    return _b_matrix(coords, xi, eta)
 
 
 def element_stiffness_Q4(
@@ -232,9 +361,44 @@ def element_stiffness_Q4(
     return ke
 
 
+def element_stiffness_Q8(
+    coords: np.ndarray,
+    D: np.ndarray,
+    thickness: float,
+) -> np.ndarray:
+    """Compute the 16x16 Q8 stiffness matrix by 3x3 Gauss integration."""
+    gauss_points = (
+        -np.sqrt(3.0 / 5.0),
+        0.0,
+        np.sqrt(3.0 / 5.0),
+    )
+    gauss_weights = (5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0)
+    ke = np.zeros((16, 16), dtype=float)
+
+    for xi, wx in zip(gauss_points, gauss_weights):
+        for eta, wy in zip(gauss_points, gauss_weights):
+            B, det_j = _b_matrix(coords, xi, eta)
+            ke += B.T @ D @ B * thickness * det_j * wx * wy
+
+    return ke
+
+
+def element_stiffness(
+    coords: np.ndarray,
+    D: np.ndarray,
+    thickness: float,
+) -> np.ndarray:
+    """Compute element stiffness for Q4 or Q8 quadrilateral elements."""
+    if coords.shape[0] == 4:
+        return element_stiffness_Q4(coords, D, thickness)
+    if coords.shape[0] == 8:
+        return element_stiffness_Q8(coords, D, thickness)
+    raise ValueError("Only Q4 and Q8 elements are supported.")
+
+
 def _element_dofs(element: np.ndarray) -> np.ndarray:
-    """Return the global degree-of-freedom indices for one Q4 element."""
-    edofs = np.empty(8, dtype=int)
+    """Return the global degree-of-freedom indices for one element."""
+    edofs = np.empty(2 * element.size, dtype=int)
     edofs[0::2] = 2 * element
     edofs[1::2] = 2 * element + 1
     return edofs
@@ -254,7 +418,7 @@ def assemble_global_stiffness(
 
     for element in elements:
         coords = nodes[element]
-        ke = element_stiffness_Q4(coords, D, thickness)
+        ke = element_stiffness(coords, D, thickness)
         edofs = _element_dofs(element)
 
         for local_i, global_i in enumerate(edofs):
@@ -343,7 +507,7 @@ def compute_nodal_stress(
         edofs = _element_dofs(element)
         u_e = U[edofs]
 
-        B, _ = _b_matrix_Q4(coords, 0.0, 0.0)
+        B, _ = _b_matrix(coords, 0.0, 0.0)
         strain = B @ u_e
         stress = D @ strain
         sigma_x, sigma_y, tau_xy = stress
@@ -406,8 +570,8 @@ def compute_ustar_naive(
     if (not np.isfinite(original_energy)) or abs(original_energy) < 1e-30:
         raise ValueError("Original strain energy is zero or non-finite.")
 
-    ustar = np.full(n_node, np.nan, dtype=float)
     all_dofs = np.arange(n_dof, dtype=int)
+    free_dofs0 = np.setdiff1d(all_dofs, fixed_dofs, assume_unique=True)
     total = len(candidate_nodes)
     progress_step = max(1, total // 10)
 
@@ -416,40 +580,83 @@ def compute_ustar_naive(
         f"for {total} candidate nodes; U0 = {original_energy:.6e}"
     )
 
-    for idx, node in enumerate(candidate_nodes, start=1):
-        extra_dofs = np.array([2 * node, 2 * node + 1], dtype=int)
-        constrained_dofs = np.unique(np.concatenate([fixed_dofs, extra_dofs]))
-        free_dofs = np.setdiff1d(all_dofs, constrained_dofs, assume_unique=True)
+    if free_dofs0.size == 0:
+        raise ValueError("No free DOFs remain in the original model.")
 
-        try:
-            if free_dofs.size == 0:
-                raise ValueError("No free DOFs remain after adding constraint.")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", MatrixRankWarning)
+            lu = splu(K[free_dofs0][:, free_dofs0].tocsc())
+    except Exception as exc:
+        raise np.linalg.LinAlgError("Failed to factorize the free stiffness matrix.") from exc
 
-            K_ff = K[free_dofs][:, free_dofs]
-            F_f = F[free_dofs]
+    global_to_free = np.full(n_dof, -1, dtype=int)
+    global_to_free[free_dofs0] = np.arange(free_dofs0.size, dtype=int)
+    u_free0 = U0[free_dofs0]
+    ustar = np.full(n_node, np.nan, dtype=float)
 
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", MatrixRankWarning)
-                U_f = spsolve(K_ff, F_f)
+    # For linear systems, additionally constraining selected DOFs to zero
+    # reduces the compliance energy by
+    #   0.5 * u_c.T @ inv(C K_ff^{-1} C.T) @ u_c
+    # where u_c is the original displacement at the newly constrained DOFs.
+    # This gives the same simple U* proxy as re-solving every constrained
+    # model, but reuses one LU factorization of the original free system.
+    batch_size = 128
+    for batch_start in range(0, total, batch_size):
+        batch_nodes = candidate_nodes[batch_start:batch_start + batch_size]
+        local_dof_lists = []
+        unique_local_dofs = []
 
-            if not np.all(np.isfinite(U_f)):
-                raise np.linalg.LinAlgError("Non-finite U* displacement result.")
+        for node in batch_nodes:
+            extra_dofs = np.array([2 * node, 2 * node + 1], dtype=int)
+            local_dofs = global_to_free[extra_dofs]
+            local_dofs = local_dofs[local_dofs >= 0]
+            local_dof_lists.append(local_dofs)
+            unique_local_dofs.extend(local_dofs.tolist())
 
-            U_c = np.zeros(n_dof, dtype=float)
-            U_c[free_dofs] = U_f
-            modified_energy = 0.5 * float(F @ U_c)
+        unique_local_dofs = np.asarray(sorted(set(unique_local_dofs)), dtype=int)
+        solved_columns = None
+        column_lookup: dict[int, int] = {}
 
-            if not np.isfinite(modified_energy):
-                raise FloatingPointError("Non-finite modified strain energy.")
+        if unique_local_dofs.size > 0:
+            rhs = np.zeros((free_dofs0.size, unique_local_dofs.size), dtype=float)
+            rhs[unique_local_dofs, np.arange(unique_local_dofs.size)] = 1.0
+            solved_columns = lu.solve(rhs)
+            column_lookup = {
+                int(dof): col for col, dof in enumerate(unique_local_dofs)
+            }
 
-            value = (original_energy - modified_energy) / original_energy
-            ustar[node] = np.clip(value, 0.0, 1.0)
-        except Exception:
-            ustar[node] = np.nan
+        for local_offset, node in enumerate(batch_nodes):
+            idx = batch_start + local_offset + 1
+            local_dofs = local_dof_lists[local_offset]
 
-        if idx == 1 or idx == total or idx % progress_step == 0:
-            percent = 100.0 * idx / total
-            print(f"  U* progress: {idx}/{total} ({percent:5.1f}%)")
+            try:
+                if local_dofs.size == 0:
+                    ustar[node] = 0.0
+                elif solved_columns is None:
+                    raise np.linalg.LinAlgError("Missing compliance columns.")
+                else:
+                    cols = [column_lookup[int(dof)] for dof in local_dofs]
+                    compliance_block = solved_columns[np.ix_(local_dofs, cols)]
+                    compliance_block = 0.5 * (
+                        compliance_block + compliance_block.T
+                    )
+                    u_c = u_free0[local_dofs]
+                    energy_drop = 0.5 * float(
+                        u_c @ np.linalg.solve(compliance_block, u_c)
+                    )
+
+                    if not np.isfinite(energy_drop):
+                        raise FloatingPointError("Non-finite U* energy drop.")
+
+                    value = energy_drop / original_energy
+                    ustar[node] = np.clip(value, 0.0, 1.0)
+            except Exception:
+                ustar[node] = np.nan
+
+            if idx == 1 or idx == total or idx % progress_step == 0:
+                percent = 100.0 * idx / total
+                print(f"  U* progress: {idx}/{total} ({percent:5.1f}%)")
 
     return ustar
 
@@ -484,52 +691,476 @@ def compute_ustar_inspection_loading(*args, **kwargs):
 
 
 def _quad_elements_to_triangles(elements: np.ndarray) -> np.ndarray:
-    """Split each Q4 element into two triangles for matplotlib triangulation."""
-    triangles = np.empty((2 * elements.shape[0], 3), dtype=int)
-    triangles[0::2] = elements[:, [0, 1, 2]]
-    triangles[1::2] = elements[:, [0, 2, 3]]
-    return triangles
+    """Split supported quadrilateral elements into plotting triangles."""
+    if elements.shape[1] == 4:
+        triangles = np.empty((2 * elements.shape[0], 3), dtype=int)
+        triangles[0::2] = elements[:, [0, 1, 2]]
+        triangles[1::2] = elements[:, [0, 2, 3]]
+        return triangles
+
+    if elements.shape[1] == 8:
+        triangles = np.empty((6 * elements.shape[0], 3), dtype=int)
+        triangles[0::6] = elements[:, [0, 4, 7]]
+        triangles[1::6] = elements[:, [4, 1, 5]]
+        triangles[2::6] = elements[:, [7, 4, 5]]
+        triangles[3::6] = elements[:, [7, 5, 6]]
+        triangles[4::6] = elements[:, [5, 2, 6]]
+        triangles[5::6] = elements[:, [7, 6, 3]]
+        return triangles
+
+    raise ValueError("Only Q4 and Q8 elements can be plotted.")
 
 
-def compute_stiffness_decay_norm(
+def _normalize_field(field: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Normalize scalar field values to [0, 1] inside mask."""
+    normalized = np.full_like(field, np.nan, dtype=float)
+    values = field[mask]
+    if values.size == 0:
+        return normalized
+
+    min_value = float(np.nanmin(values))
+    max_value = float(np.nanmax(values))
+    scale = max_value - min_value
+    if (not np.isfinite(scale)) or scale <= 1e-14:
+        normalized[mask] = 0.0
+    else:
+        normalized[mask] = np.clip((field[mask] - min_value) / scale, 0.0, 1.0)
+    return normalized
+
+
+def _masked_gaussian_filter(
+    field: np.ndarray,
+    mask: np.ndarray,
+    sigma: float,
+) -> np.ndarray:
+    """Smooth a scalar field without bleeding invalid values into the domain."""
+    if sigma <= 0.0:
+        smoothed = np.array(field, dtype=float, copy=True)
+        smoothed[~mask] = np.nan
+        return smoothed
+
+    values = np.where(mask, np.nan_to_num(field, nan=0.0), 0.0)
+    weights = mask.astype(float)
+    numerator = ndimage.gaussian_filter(values, sigma=sigma, mode="nearest")
+    denominator = ndimage.gaussian_filter(weights, sigma=sigma, mode="nearest")
+
+    smoothed = np.full_like(field, np.nan, dtype=float)
+    active = denominator > 1e-12
+    smoothed[active] = numerator[active] / denominator[active]
+    smoothed[~mask] = np.nan
+    return smoothed
+
+
+def _interpolate_ustar_to_grid(
     nodes: np.ndarray,
     elements: np.ndarray,
     ustar: np.ndarray,
-) -> np.ndarray:
-    """Compute nodal |lambda| where lambda = -grad(U*) by element averaging."""
-    n_node = nodes.shape[0]
-    ustar_clean = np.nan_to_num(ustar, nan=0.0, posinf=0.0, neginf=0.0)
-    grad_sum = np.zeros((n_node, 2), dtype=float)
-    counts = np.zeros(n_node, dtype=float)
+    grid_resolution: int,
+):
+    """Interpolate nodal U* values to a regular 2D grid."""
+    grid_resolution = max(3, int(grid_resolution))
+    triangles = _quad_elements_to_triangles(elements)
+    triangulation = mtri.Triangulation(nodes[:, 0], nodes[:, 1], triangles)
+    interpolator = mtri.LinearTriInterpolator(
+        triangulation,
+        np.nan_to_num(ustar, nan=0.0, posinf=0.0, neginf=0.0),
+    )
 
-    for element in elements:
-        coords = nodes[element]
-        _, dN_dxi = shape_Q4(0.0, 0.0)
-        jacobian = coords.T @ dN_dxi
-        det_j = float(np.linalg.det(jacobian))
-        if det_j <= 0.0:
+    x_min, y_min = np.min(nodes, axis=0)
+    x_max, y_max = np.max(nodes, axis=0)
+    width = x_max - x_min
+    height = y_max - y_min
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError("Invalid model bounds for U* path extraction.")
+
+    if width >= height:
+        nx_grid = int(grid_resolution)
+        ny_grid = max(3, int(round(grid_resolution * height / width)))
+    else:
+        ny_grid = int(grid_resolution)
+        nx_grid = max(3, int(round(grid_resolution * width / height)))
+
+    x_grid = np.linspace(x_min, x_max, nx_grid)
+    y_grid = np.linspace(y_min, y_max, ny_grid)
+    X, Y = np.meshgrid(x_grid, y_grid)
+    ustar_grid_masked = interpolator(X, Y)
+    mask = ~np.ma.getmaskarray(ustar_grid_masked)
+    ustar_grid = np.asarray(ustar_grid_masked.filled(np.nan), dtype=float)
+    mask &= np.isfinite(ustar_grid)
+    return X, Y, x_grid, y_grid, ustar_grid, mask
+
+
+def _true_segments(mask_1d: np.ndarray) -> list[tuple[int, int]]:
+    """Return inclusive index ranges of True segments in a 1D mask."""
+    segments = []
+    start = None
+    for idx, value in enumerate(mask_1d):
+        if value and start is None:
+            start = idx
+        elif (not value) and start is not None:
+            segments.append((start, idx - 1))
+            start = None
+
+    if start is not None:
+        segments.append((start, len(mask_1d) - 1))
+
+    return segments
+
+
+def _fill_invalid_with_nearest(field: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Fill invalid scalar-field values with nearest valid values for splines."""
+    valid = mask & np.isfinite(field)
+    if not np.any(valid):
+        raise ValueError("No valid U* grid values are available for ridge tracing.")
+
+    _, nearest_indices = ndimage.distance_transform_edt(
+        ~valid,
+        return_indices=True,
+    )
+    filled = np.asarray(field, dtype=float)[tuple(nearest_indices)]
+    return filled
+
+
+def _continuous_ustar_value(
+    spline: RectBivariateSpline,
+    x_value: float,
+    y_value: float,
+) -> float:
+    """Evaluate the continuous U* spline at a physical coordinate."""
+    return float(spline.ev(y_value, x_value))
+
+
+def _continuous_ustar_dyy(
+    spline: RectBivariateSpline,
+    x_value: float,
+    y_value: float,
+) -> float:
+    """Evaluate d2U*/dy2 for the continuous U* spline."""
+    return float(spline.ev(y_value, x_value, dx=2, dy=0))
+
+
+def _continuous_ustar_dy(
+    spline: RectBivariateSpline,
+    x_value: float,
+    y_value: float,
+) -> float:
+    """Evaluate dU*/dy for the continuous U* spline."""
+    return float(spline.ev(y_value, x_value, dx=1, dy=0))
+
+
+def _continuous_ridge_candidates_for_x(
+    spline: RectBivariateSpline,
+    x_value: float,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    domain_mask: np.ndarray,
+    max_per_segment: int = 12,
+) -> list[tuple[float, float, float]]:
+    """Find continuous cross-section ridge candidates at one x coordinate.
+
+    The U* field is treated as a differentiable scalar field through a tensor
+    spline. For every valid y-segment at the requested x, candidate ridge points
+    are stationary points of U*(x, y) in the transverse direction, i.e.
+    dU*/dy = 0, refined by continuous root finding. This avoids forcing the load
+    path through FEM nodes or regular-grid vertices.
+    """
+    col = int(np.argmin(np.abs(x_grid - x_value)))
+    y_spacing = float(y_grid[1] - y_grid[0])
+    candidates: list[tuple[float, float, float]] = []
+
+    for row_start, row_end in _true_segments(domain_mask[:, col]):
+        if row_end <= row_start:
             continue
 
-        dN_dx = dN_dxi @ np.linalg.inv(jacobian)
-        grad_ustar = ustar_clean[element] @ dN_dx
+        # Avoid selecting a local maximum exactly at a rasterized segment
+        # boundary. The boundary itself remains available visually, but the
+        # ridge detector works on interior contour-field behavior.
+        margin = 2 if (row_end - row_start) > 6 else 0
+        row_a = row_start + margin
+        row_b = row_end - margin
+        if row_b <= row_a:
+            row_a = row_start
+            row_b = row_end
 
-        for node in element:
-            grad_sum[node] += grad_ustar
-            counts[node] += 1.0
+        y_min = float(y_grid[row_a])
+        y_max = float(y_grid[row_b])
+        if y_max <= y_min:
+            continue
 
-    active = counts > 0.0
-    grad = np.zeros_like(grad_sum)
-    grad[active] = grad_sum[active] / counts[active, None]
-    return np.sqrt(grad[:, 0] ** 2 + grad[:, 1] ** 2)
+        sample_count = max(16, min(160, 2 * (row_b - row_a + 1)))
+        y_samples = np.linspace(y_min, y_max, sample_count)
+        values = np.array(
+            [_continuous_ustar_value(spline, x_value, y) for y in y_samples],
+            dtype=float,
+        )
+        derivative_values = np.array(
+            [_continuous_ustar_dy(spline, x_value, y) for y in y_samples],
+            dtype=float,
+        )
+
+        root_values = []
+        derivative_tol = 1e-8
+        for idx in range(sample_count - 1):
+            y_left = float(y_samples[idx])
+            y_right = float(y_samples[idx + 1])
+            d_left = float(derivative_values[idx])
+            d_right = float(derivative_values[idx + 1])
+
+            if abs(d_left) < derivative_tol:
+                root_values.append(y_left)
+                continue
+            if d_left * d_right > 0.0:
+                continue
+
+            try:
+                root = brentq(
+                    lambda y_value: _continuous_ustar_dy(
+                        spline,
+                        x_value,
+                        y_value,
+                    ),
+                    y_left,
+                    y_right,
+                    xtol=1e-8,
+                    rtol=1e-8,
+                    maxiter=50,
+                )
+            except ValueError:
+                continue
+            root_values.append(float(root))
+
+        if not root_values:
+            # If the spline derivative has no root in a short valid segment,
+            # fall back to a continuous local maximum of U*(x,y) in that segment.
+            local_indices = _local_maxima_indices(values)
+            if not local_indices:
+                local_indices = [int(np.argmax(values))]
+            local_indices = sorted(
+                local_indices,
+                key=lambda idx: values[idx],
+                reverse=True,
+            )[:max_per_segment]
+
+            for local_idx in local_indices:
+                left_idx = max(0, local_idx - 1)
+                right_idx = min(sample_count - 1, local_idx + 1)
+                lower = float(y_samples[left_idx])
+                upper = float(y_samples[right_idx])
+                if upper <= lower:
+                    continue
+
+                result = minimize_scalar(
+                    lambda y_value: -_continuous_ustar_value(
+                        spline,
+                        x_value,
+                        y_value,
+                    ),
+                    bounds=(lower, upper),
+                    method="bounded",
+                    options={"xatol": 1e-8},
+                )
+                if result.success:
+                    root_values.append(float(np.clip(result.x, lower, upper)))
+
+        root_values = sorted(
+            root_values,
+            key=lambda y_value: _continuous_ustar_value(spline, x_value, y_value),
+            reverse=True,
+        )[:max_per_segment]
+
+        for y_peak in root_values:
+            value = _continuous_ustar_value(spline, x_value, y_peak)
+            curvature = _continuous_ustar_dyy(spline, x_value, y_peak)
+            candidates.append((y_peak, value, curvature))
+
+    unique: list[tuple[float, float, float]] = []
+    for y_peak, value, curvature in sorted(
+        candidates,
+        key=lambda item: item[1],
+        reverse=True,
+    ):
+        if all(abs(y_peak - existing[0]) > 2.0 * y_spacing for existing in unique):
+            unique.append((y_peak, value, curvature))
+
+    return unique
 
 
-def _build_node_adjacency(n_node: int, elements: np.ndarray) -> list[set[int]]:
-    """Build node adjacency from Q4 element connectivity."""
-    adjacency = [set() for _ in range(n_node)]
-    for element in elements:
-        for node in element:
-            adjacency[node].update(int(other) for other in element if other != node)
-    return adjacency
+def _trace_continuous_ridgeline_branches(
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    ustar_field: np.ndarray,
+    domain_mask: np.ndarray,
+    load_point: np.ndarray,
+    fixed_points: np.ndarray,
+    max_paths: int,
+) -> list[np.ndarray]:
+    """Trace load paths on continuous U* ridges instead of a grid graph.
+
+    This approximates the paper's visual statement that the main load-transfer
+    path follows the ridgeline of the U* contour graph. The scalar field is
+    represented by a continuous spline; each point on the path is a continuous
+    cross-section stationary point of U*(x, y), found from dU*/dy = 0, not a
+    FEM node or a regular-grid vertex. The fixed edge is still treated as a
+    boundary set.
+    """
+    max_paths = max(1, int(max_paths))
+    filled_field = _fill_invalid_with_nearest(ustar_field, domain_mask)
+    spline = RectBivariateSpline(y_grid, x_grid, filled_field, kx=3, ky=3, s=0.0)
+
+    fixed_x = float(np.median(fixed_points[:, 0]))
+    x_start = float(load_point[0])
+    y_start = float(load_point[1])
+    x_min = float(x_grid[0])
+    x_max = float(x_grid[-1])
+    y_min = float(y_grid[0])
+    y_max = float(y_grid[-1])
+    height = max(y_max - y_min, 1e-12)
+    x_start = float(np.clip(x_start, x_min, x_max))
+    fixed_x = float(np.clip(fixed_x, x_min, x_max))
+
+    # Use more samples than the FEM mesh, but do not constrain points to these
+    # sample-grid vertices. The y coordinate is optimized continuously.
+    n_steps = max(160, int(1.4 * len(x_grid)))
+    x_values = np.linspace(x_start, fixed_x, n_steps)
+
+    if max_paths > 1:
+        branch_sides = [1, -1]
+        if max_paths > 2:
+            branch_sides.extend([0] * (max_paths - 2))
+    else:
+        branch_sides = [0]
+
+    paths: list[np.ndarray] = []
+    used_end_y: list[float] = []
+    endpoint_gap = 0.04 * height
+    side_gap = 0.025 * height
+
+    for side in branch_sides[:max_paths]:
+        points = []
+        previous_y = y_start
+        accumulated_score = 0.0
+
+        for step_index, x_value in enumerate(x_values):
+            candidates = _continuous_ridge_candidates_for_x(
+                spline,
+                float(x_value),
+                x_grid,
+                y_grid,
+                domain_mask,
+            )
+            if not candidates:
+                continue
+
+            progress = step_index / max(1, n_steps - 1)
+            if side == 0:
+                col = int(np.argmin(np.abs(x_grid - x_value)))
+                row = int(np.argmin(np.abs(y_grid - y_start)))
+                if domain_mask[row, col]:
+                    candidates.append(
+                        (
+                            y_start,
+                            _continuous_ustar_value(spline, float(x_value), y_start),
+                            _continuous_ustar_dyy(spline, float(x_value), y_start),
+                        )
+                    )
+
+            filtered = candidates
+            if side > 0 and progress > 0.03:
+                filtered = [
+                    candidate for candidate in candidates
+                    if candidate[0] >= y_start + side_gap
+                ]
+            elif side < 0 and progress > 0.03:
+                filtered = [
+                    candidate for candidate in candidates
+                    if candidate[0] <= y_start - side_gap
+                ]
+
+            if not filtered:
+                filtered = candidates
+
+            def score(candidate: tuple[float, float, float]) -> float:
+                y_peak, value, curvature = candidate
+                jump = abs(y_peak - previous_y) / height
+                curvature_bonus = 0.01 * min(max(0.0, -curvature), 5.0)
+                if side == 0:
+                    return (
+                        0.05 * value
+                        + curvature_bonus
+                        - 5.0 * jump
+                        - 3.0 * abs(y_peak - y_start) / height
+                    )
+                else:
+                    continuity_weight = 3.0
+                    center_penalty = 0.0
+                return value + curvature_bonus - continuity_weight * jump - center_penalty
+
+            y_peak, value, _ = max(filtered, key=score)
+            points.append([float(x_value), float(y_peak)])
+            previous_y = float(y_peak)
+            accumulated_score += float(value)
+
+        if len(points) < 2:
+            continue
+
+        path = np.asarray(points, dtype=float)
+        end_y = float(path[-1, 1])
+        if any(abs(end_y - used) < endpoint_gap for used in used_end_y):
+            continue
+
+        used_end_y.append(end_y)
+        paths.append(path)
+        if len(paths) >= max_paths:
+            break
+
+    if not paths:
+        fallback = np.column_stack(
+            [
+                x_values,
+                np.full_like(x_values, y_start, dtype=float),
+            ]
+        )
+        paths = [fallback]
+
+    return paths
+
+
+def _local_maxima_indices(values: np.ndarray) -> list[int]:
+    """Return local maxima indices in a 1D array."""
+    if values.size == 0:
+        return []
+    if values.size <= 2:
+        return [0]
+
+    maxima = []
+    for idx in range(1, values.size - 1):
+        if values[idx] >= values[idx - 1] and values[idx] >= values[idx + 1]:
+            maxima.append(idx)
+    return maxima
+
+
+def _nearest_node_indices(nodes: np.ndarray, path_points: np.ndarray) -> np.ndarray:
+    """Map path coordinates to nearest FEM nodes for backward-compatible output."""
+    if path_points.size == 0:
+        return np.asarray([], dtype=int)
+
+    nearest_nodes = []
+    for point in path_points:
+        distance2 = np.sum((nodes - point) ** 2, axis=1)
+        nearest_nodes.append(int(np.argmin(distance2)))
+    return np.asarray(nearest_nodes, dtype=int)
+
+
+def _stack_path_arrays(path_arrays: list[np.ndarray], width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Stack variable-length path arrays and return offsets."""
+    if not path_arrays:
+        return np.empty((0, width), dtype=float), np.asarray([0], dtype=int)
+
+    offsets = [0]
+    for path in path_arrays:
+        offsets.append(offsets[-1] + len(path))
+    stacked = np.vstack(path_arrays)
+    return stacked.reshape((-1, width)), np.asarray(offsets, dtype=int)
 
 
 def trace_ustar_load_path(
@@ -538,20 +1169,24 @@ def trace_ustar_load_path(
     ustar: np.ndarray,
     load_node: int,
     fixed_dofs: np.ndarray,
-    alpha: float = 1.0,
-    beta: float = 0.05,
-    gamma: float = 0.30,
-    line_weight: float = 1.00,
-    max_steps: int | None = None,
-    distance_tol: float | None = None,
-) -> np.ndarray:
-    """Trace a simple U* ridgeline path from the load point to fixed nodes.
+    grid_resolution: int = 260,
+    smoothing_sigma: float = 1.2,
+    ridge_quantile: float = 0.65,
+    max_paths: int = 1,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Extract U* contour-ridgeline load paths on an interpolated 2D field.
 
-    The path follows the idea in docs/U*の書き方.md: among the 8-neighbor
-    candidates that move closer to the fixed region, choose the node that keeps
-    U* high while avoiding large stiffness decay |lambda| = |-grad(U*)|. For a
-    fully fixed edge, the fixed node nearest to the load node is used as the
-    representative target so the traced path does not drift along the edge.
+    The paper describes the main load-transfer path as a ridgeline on the U*
+    contour graph and defines the stiffness decay vector lambda = -grad(U*).
+    この処理は、論文の「main load transfer path follows the ridgeline of the
+    U* contour graph」という記述を近似的に実装するものであり、論文は
+    詳細な自動抽出アルゴリズムまでは提示していない。
+
+    This implementation avoids a FEM-node greedy walk, a regular-grid graph
+    walk, and a single representative fixed node. It interpolates U* to a
+    regular scalar field, smooths it lightly, builds a continuous spline
+    U*(x,y), and traces continuous cross-section ridge points from the load
+    point toward the fixed boundary set.
     """
     n_node = nodes.shape[0]
     fixed_nodes = np.unique(np.asarray(fixed_dofs, dtype=int) // 2)
@@ -562,89 +1197,44 @@ def trace_ustar_load_path(
     if not (0 <= load_node < n_node):
         raise ValueError("load_node is outside the node index range.")
 
-    target_fixed_node = fixed_nodes[
-        np.argmin(np.linalg.norm(nodes[fixed_nodes] - nodes[load_node], axis=1))
-    ]
-    target_point = nodes[target_fixed_node]
-    start_point = nodes[load_node]
-    line_vector = target_point - start_point
-    line_length = np.linalg.norm(line_vector)
+    load_point = nodes[load_node]
+    fixed_points = nodes[fixed_nodes]
 
-    ustar_clean = np.clip(
-        np.nan_to_num(ustar, nan=0.0, posinf=0.0, neginf=0.0),
-        0.0,
-        1.0,
+    _, _, x_grid, y_grid, ustar_grid, domain_mask = _interpolate_ustar_to_grid(
+        nodes,
+        elements,
+        ustar,
+        grid_resolution,
     )
-    lambda_norm = compute_stiffness_decay_norm(nodes, elements, ustar_clean)
-    lambda_scale = np.nanmax(lambda_norm)
-    if (not np.isfinite(lambda_scale)) or lambda_scale <= 0.0:
-        lambda_scale = 1.0
+    ustar_normalized = _normalize_field(ustar_grid, domain_mask)
+    ustar_smooth = _masked_gaussian_filter(
+        ustar_normalized,
+        domain_mask,
+        smoothing_sigma,
+    )
+    ustar_smooth = _normalize_field(ustar_smooth, domain_mask)
 
-    dist_to_fixed = np.linalg.norm(nodes - target_point, axis=1)
+    # ridge_quantile is kept in the public CLI for compatibility with older
+    # grid-ridge experiments. The current ridge tracer uses continuous
+    # transverse stationary points of U*(x,y), so it does not threshold a raster
+    # ridge mask.
+    _ = ridge_quantile
 
-    dist_scale = np.nanmax(dist_to_fixed[np.isfinite(dist_to_fixed)])
-    if (not np.isfinite(dist_scale)) or dist_scale <= 0.0:
-        dist_scale = 1.0
+    path_points_list = _trace_continuous_ridgeline_branches(
+        x_grid,
+        y_grid,
+        ustar_smooth,
+        domain_mask,
+        load_point,
+        fixed_points,
+        max_paths,
+    )
 
-    if distance_tol is None:
-        edge_lengths = []
-        for element in elements:
-            edge_pairs = ((0, 1), (1, 2), (2, 3), (3, 0))
-            for local_i, local_j in edge_pairs:
-                edge_lengths.append(
-                    np.linalg.norm(nodes[element[local_i]] - nodes[element[local_j]])
-                )
-        min_edge = min(edge_lengths) if edge_lengths else 1e-12
-        distance_tol = 0.5 * min_edge
+    path_nodes_list = []
+    for path_points in path_points_list:
+        path_nodes_list.append(_nearest_node_indices(nodes, path_points))
 
-    if max_steps is None:
-        max_steps = n_node
-
-    current = int(load_node)
-    visited = {current}
-    path = [current]
-    adjacency = _build_node_adjacency(n_node, elements)
-
-    for _ in range(max_steps):
-        current_dist = dist_to_fixed[current]
-        if current == target_fixed_node or current_dist <= distance_tol:
-            break
-
-        candidates = []
-
-        for candidate in adjacency[current]:
-            if candidate in visited:
-                continue
-
-            candidate_dist = dist_to_fixed[candidate]
-            if candidate_dist >= current_dist - 1e-12:
-                continue
-
-            progress = (current_dist - candidate_dist) / dist_scale
-            if line_length > 0.0:
-                relative = nodes[candidate] - start_point
-                line_offset = abs(
-                    line_vector[0] * relative[1] - line_vector[1] * relative[0]
-                ) / line_length
-            else:
-                line_offset = 0.0
-            score = (
-                alpha * ustar_clean[candidate]
-                - beta * (lambda_norm[candidate] / lambda_scale)
-                - gamma * (candidate_dist / dist_scale)
-                - line_weight * (line_offset / dist_scale)
-                + 0.05 * progress
-            )
-            candidates.append((score, candidate))
-
-        if not candidates:
-            break
-
-        _, current = max(candidates, key=lambda item: item[0])
-        visited.add(current)
-        path.append(current)
-
-    return np.asarray(path, dtype=int)
+    return path_points_list, path_nodes_list
 
 
 def plot_field(
@@ -717,7 +1307,7 @@ def plot_ustar_path(
     nodes: np.ndarray,
     elements: np.ndarray,
     ustar: np.ndarray,
-    path_nodes: np.ndarray,
+    path_points: list[np.ndarray] | np.ndarray,
     load_node: int,
     fixed_dofs: np.ndarray,
     filename: str,
@@ -743,8 +1333,13 @@ def plot_ustar_path(
     fig.colorbar(contour, ax=ax, label="Approximate U*")
     _draw_hole(ax, hole_center, hole_radius)
 
-    if path_nodes.size > 0:
-        path_xy = nodes[path_nodes]
+    if isinstance(path_points, list):
+        path_list = [np.asarray(path, dtype=float) for path in path_points if len(path) > 0]
+    else:
+        path_array = np.asarray(path_points, dtype=float)
+        path_list = [path_array] if path_array.size > 0 else []
+
+    for path_xy in path_list:
         ax.plot(
             path_xy[:, 0],
             path_xy[:, 1],
@@ -762,8 +1357,8 @@ def plot_ustar_path(
             zorder=5,
         )
 
-        arrow_step = max(1, (path_nodes.size - 1) // 6)
-        for idx in range(0, path_nodes.size - 1, arrow_step):
+        arrow_step = max(1, (path_xy.shape[0] - 1) // 6)
+        for idx in range(0, path_xy.shape[0] - 1, arrow_step):
             ax.annotate(
                 "",
                 xy=path_xy[idx + 1],
@@ -826,7 +1421,8 @@ def save_results(
     ustar: np.ndarray,
     fixed_dofs: np.ndarray,
     force_vector: np.ndarray,
-    ustar_path_nodes: np.ndarray | None = None,
+    ustar_path_nodes: list[np.ndarray] | np.ndarray | None = None,
+    ustar_path_points: list[np.ndarray] | np.ndarray | None = None,
     load_node: int | None = None,
     mesh_kind: str = "solid",
     hole_center: tuple[float, float] | None = None,
@@ -834,7 +1430,26 @@ def save_results(
 ) -> None:
     """Save FEM and U* analysis results to a compressed NumPy archive."""
     if ustar_path_nodes is None:
-        ustar_path_nodes = np.asarray([], dtype=int)
+        path_nodes_stacked = np.asarray([], dtype=int)
+        path_node_offsets = np.asarray([0], dtype=int)
+    elif isinstance(ustar_path_nodes, list):
+        node_arrays = [np.asarray(path, dtype=int).reshape((-1, 1)) for path in ustar_path_nodes]
+        path_nodes_2d, path_node_offsets = _stack_path_arrays(node_arrays, 1)
+        path_nodes_stacked = path_nodes_2d[:, 0].astype(int)
+    else:
+        path_nodes_stacked = np.asarray(ustar_path_nodes, dtype=int)
+        path_node_offsets = np.asarray([0, path_nodes_stacked.size], dtype=int)
+
+    if ustar_path_points is None:
+        path_points_stacked = np.empty((0, 2), dtype=float)
+        path_point_offsets = np.asarray([0], dtype=int)
+    elif isinstance(ustar_path_points, list):
+        point_arrays = [np.asarray(path, dtype=float).reshape((-1, 2)) for path in ustar_path_points]
+        path_points_stacked, path_point_offsets = _stack_path_arrays(point_arrays, 2)
+    else:
+        path_points_stacked = np.asarray(ustar_path_points, dtype=float).reshape((-1, 2))
+        path_point_offsets = np.asarray([0, path_points_stacked.shape[0]], dtype=int)
+
     if load_node is None:
         load_node = -1
     if hole_center is None:
@@ -859,7 +1474,10 @@ def save_results(
         ustar=ustar,
         fixed_dofs=fixed_dofs,
         force_vector=force_vector,
-        ustar_path_nodes=np.asarray(ustar_path_nodes, dtype=int),
+        ustar_path_nodes=path_nodes_stacked,
+        ustar_path_node_offsets=path_node_offsets,
+        ustar_path_points=path_points_stacked,
+        ustar_path_point_offsets=path_point_offsets,
         load_node=np.asarray(load_node, dtype=int),
         mesh_kind=np.asarray(mesh_kind),
         hole_center=hole_center_array,
@@ -912,13 +1530,22 @@ def parse_args() -> argparse.Namespace:
         "--hole-radial-layers",
         type=int,
         default=12,
-        help="Number of radial Q4 layers around the hole.",
+        help="Number of radial element layers around the hole.",
     )
     parser.add_argument(
         "--hole-circumferential-divisions",
         type=int,
         default=96,
         help="Number of angular divisions around the circular hole.",
+    )
+    parser.add_argument(
+        "--hole-element",
+        choices=("q4", "q8", "plane183"),
+        default="plane183",
+        help=(
+            "Element used for circular-hole plates. 'plane183' is a "
+            "pure-Python Q8 approximation, not a call to Ansys."
+        ),
     )
     parser.add_argument(
         "--ustar-stride",
@@ -931,6 +1558,36 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Prefix for output files. Defaults depend on whether --hole is used.",
+    )
+    parser.add_argument(
+        "--path-grid-resolution",
+        type=int,
+        default=260,
+        help=(
+            "Resolution used to sample and spline-interpolate U* before "
+            "continuous ridgeline tracing."
+        ),
+    )
+    parser.add_argument(
+        "--path-smoothing-sigma",
+        type=float,
+        default=1.2,
+        help="Gaussian smoothing sigma for the interpolated U* field.",
+    )
+    parser.add_argument(
+        "--ridge-quantile",
+        type=float,
+        default=0.65,
+        help=(
+            "Compatibility option from the older grid-ridge tracer; the "
+            "continuous tracer does not threshold a raster ridge mask."
+        ),
+    )
+    parser.add_argument(
+        "--max-load-paths",
+        type=int,
+        default=0,
+        help="Maximum number of U* ridgeline paths. 0 means auto.",
     )
     return parser.parse_args()
 
@@ -1012,7 +1669,12 @@ def main() -> None:
             0.5 * H if args.hole_cy is None else args.hole_cy,
         )
         hole_radius = args.hole_radius
-        mesh_kind = "circular_hole"
+        hole_element_order = 1 if args.hole_element == "q4" else 2
+        mesh_kind = (
+            "circular_hole_q4"
+            if hole_element_order == 1
+            else "circular_hole_plane183_like_q8"
+        )
         nodes, elements = create_circular_hole_mesh(
             L,
             H,
@@ -1020,6 +1682,7 @@ def main() -> None:
             hole_radius,
             args.hole_radial_layers,
             args.hole_circumferential_divisions,
+            hole_element_order,
         )
     else:
         nodes, elements = create_rect_mesh(L, H, nx, ny)
@@ -1050,12 +1713,17 @@ def main() -> None:
 
     ustar = compute_ustar_naive(K, F, fixed_dofs, U, candidate_nodes)
     ustar_for_plot = np.nan_to_num(ustar, nan=0.0)
-    ustar_path_nodes = trace_ustar_load_path(
+    max_load_paths = args.max_load_paths if args.max_load_paths > 0 else (2 if args.hole else 1)
+    ustar_path_points, ustar_path_nodes = trace_ustar_load_path(
         nodes,
         elements,
         ustar_for_plot,
         load_node,
         fixed_dofs,
+        args.path_grid_resolution,
+        args.path_smoothing_sigma,
+        args.ridge_quantile,
+        max_load_paths,
     )
 
     save_results(
@@ -1074,6 +1742,7 @@ def main() -> None:
         fixed_dofs,
         F,
         ustar_path_nodes,
+        ustar_path_points,
         load_node,
         mesh_kind,
         hole_center,
@@ -1111,7 +1780,7 @@ def main() -> None:
         nodes,
         elements,
         ustar_for_plot,
-        ustar_path_nodes,
+        ustar_path_points,
         load_node,
         fixed_dofs,
         ustar_path_plot,
@@ -1137,8 +1806,11 @@ def main() -> None:
     print(f"  Maximum displacement : {np.max(u_norm):.6e}")
     print(f"  Maximum von Mises    : {np.max(von_mises):.6e}")
     print(f"  U* min / max         : {ustar_min:.6e} / {ustar_max:.6e}")
-    print(f"  U* path node count   : {ustar_path_nodes.size}")
-    print(f"  U* path end node     : {ustar_path_nodes[-1]}")
+    path_lengths = [path.shape[0] for path in ustar_path_points]
+    print(f"  U* path count        : {len(ustar_path_points)}")
+    print(f"  U* path point counts : {path_lengths}")
+    if ustar_path_points:
+        print(f"  U* path end points   : {[path[-1].tolist() for path in ustar_path_points]}")
     print(f"  Saved result file    : {result_filename}")
     print(
         "  Saved plot files     : "

@@ -49,11 +49,16 @@ Rectangular plate with a central circular hole:
 python3 src/ustar_single_plate.py --hole
 ```
 
+For hole meshes, `--hole` uses a pure-Python PLANE183-like Q8 quadratic
+quadrilateral by default. This does not call Ansys; it uses the same FEM code in
+this repository. Use `--hole-element q4` to force the previous 4-node element.
+
 Change initial geometry, load, and output prefix:
 
 ```bash
 python3 src/ustar_single_plate.py \
   --hole \
+  --hole-element plane183 \
   --hole-radius 0.22 \
   --hole-radial-layers 16 \
   --hole-circumferential-divisions 128 \
@@ -61,8 +66,27 @@ python3 src/ustar_single_plate.py \
   --output-prefix outputs/hole_r022/sample
 ```
 
+Load-path extraction controls:
+
+```bash
+python3 src/ustar_single_plate.py \
+  --hole \
+  --path-grid-resolution 320 \
+  --path-smoothing-sigma 1.5 \
+  --ridge-quantile 0.65 \
+  --max-load-paths 2
+```
+
 ## Notes
 
 The current U* calculation is a simplified concept-check indicator based on the
 global strain-energy change caused by adding nodal constraints. It is not the
 rigorous inspection loading method.
+
+The U* load path is extracted from a continuous 2D scalar field. The code
+normalizes and lightly smooths U*, builds a spline representation of U*(x, y),
+and traces continuous transverse stationary points of that field, found from
+`dU*/dy = 0`. Path points are not forced through FEM nodes or regular-grid
+vertices. Hole boundary guide rows, a straight load-support line penalty, and a
+single representative fixed node are not used. The fixed edge is treated as a
+boundary set.
