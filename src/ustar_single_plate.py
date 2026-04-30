@@ -21,7 +21,7 @@ import matplotlib.pyplot as plt
 import matplotlib.tri as mtri
 import numpy as np
 from scipy import ndimage
-from scipy.interpolate import RectBivariateSpline
+from scipy.interpolate import RectBivariateSpline, splprep, splev
 from scipy.optimize import brentq, minimize_scalar
 from scipy.sparse import coo_matrix, csr_matrix
 from scipy.sparse.linalg import MatrixRankWarning, splu, spsolve
@@ -40,8 +40,9 @@ TEST40_PRESET = {
     "hole_cx": 20.0,
     "hole_cy": 9.5,
     "hole_radius": 5.5,
-    "hole_radial_layers": 12,
-    "hole_circumferential_divisions": 128,
+    "hole_radial_layers": 80,
+    "hole_circumferential_divisions": 80,
+    "hole_element": "q4",
 }
 
 
@@ -742,6 +743,21 @@ def _normalize_field(field: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return normalized
 
 
+def _levels_from_field(field: np.ndarray, mask: np.ndarray, count: int) -> np.ndarray:
+    """Create evenly spaced contour levels inside the valid field range."""
+    count = max(3, int(count))
+    values = field[mask & np.isfinite(field)]
+    if values.size == 0:
+        raise ValueError("No valid U* values are available for contour levels.")
+
+    vmin = float(np.nanmin(values))
+    vmax = float(np.nanmax(values))
+    if vmax - vmin <= 1e-14:
+        raise ValueError("U* field is nearly constant; contour levels cannot be built.")
+
+    return np.linspace(vmin, vmax, count + 2)[1:-1]
+
+
 def _masked_gaussian_filter(
     field: np.ndarray,
     mask: np.ndarray,
@@ -1165,6 +1181,67 @@ def _nearest_node_indices(nodes: np.ndarray, path_points: np.ndarray) -> np.ndar
     return np.asarray(nearest_nodes, dtype=int)
 
 
+def _path_contour_intersections(
+    path: np.ndarray,
+    spline: RectBivariateSpline,
+    levels: np.ndarray,
+) -> np.ndarray:
+    """Return one continuous ridge point per contour level along one branch."""
+    path = np.asarray(path, dtype=float)
+    if path.shape[0] < 2:
+        return np.empty((0, 3), dtype=float)
+
+    x_values = path[:, 0]
+    y_values = path[:, 1]
+    u_values = spline.ev(y_values, x_values)
+    points = []
+
+    for level in levels:
+        diff = u_values - level
+        crossing_indices = np.where(diff[:-1] * diff[1:] <= 0.0)[0]
+        if crossing_indices.size == 0:
+            continue
+
+        # Keep one representative point per contour level and branch. The
+        # underlying ridge path remains continuous; the plotted marker is the
+        # intersection with this U* contour level.
+        idx = int(crossing_indices[0])
+        d0 = float(diff[idx])
+        d1 = float(diff[idx + 1])
+        if abs(d0) + abs(d1) <= 1e-14:
+            t = 0.0
+        else:
+            t = abs(d0) / (abs(d0) + abs(d1))
+
+        point = (1.0 - t) * path[idx] + t * path[idx + 1]
+        points.append((float(point[0]), float(point[1]), float(level)))
+
+    return np.asarray(points, dtype=float).reshape((-1, 3))
+
+
+def _smooth_line_through_points(points: np.ndarray) -> np.ndarray:
+    """Return a smooth 2D curve through contour-ridge points for plotting."""
+    points = np.asarray(points, dtype=float)
+    if points.shape[0] < 2:
+        return np.empty((0, 2), dtype=float)
+
+    ordered = points[np.argsort(points[:, 0])]
+    if ordered.shape[0] < 4:
+        return ordered[:, :2]
+
+    try:
+        tck, _ = splprep(
+            [ordered[:, 0], ordered[:, 1]],
+            s=0.002,
+            k=3,
+        )
+        sample = np.linspace(0.0, 1.0, 220)
+        line_x, line_y = splev(sample, tck)
+        return np.column_stack([line_x, line_y]).astype(float)
+    except ValueError:
+        return ordered[:, :2]
+
+
 def _stack_path_arrays(path_arrays: list[np.ndarray], width: int) -> tuple[np.ndarray, np.ndarray]:
     """Stack variable-length path arrays and return offsets."""
     if not path_arrays:
@@ -1327,8 +1404,141 @@ def plot_ustar_path(
     filename: str,
     hole_center: tuple[float, float] | None = None,
     hole_radius: float | None = None,
+    grid_resolution: int = 260,
+    smoothing_sigma: float = 1.2,
+    contour_count: int = 16,
 ) -> None:
-    """Plot U* contours with the traced load-transfer path overlaid."""
+    """Plot smoothed U* contours with contour-ridge points and smooth paths.
+
+    This is the default load-path visualization. It matches the diagnostic
+    "U* contour ridge points" plot: U* is treated as a continuous scalar field,
+    lightly smoothed, contour levels are drawn, and only the ridge/contour
+    intersection points are connected by a smooth line.
+    """
+    fixed_nodes = np.unique(np.asarray(fixed_dofs, dtype=int) // 2)
+
+    X, Y, x_grid, y_grid, ustar_grid, domain_mask = _interpolate_ustar_to_grid(
+        nodes,
+        elements,
+        ustar,
+        grid_resolution,
+    )
+    ustar_normalized = _normalize_field(ustar_grid, domain_mask)
+    ustar_smooth = _masked_gaussian_filter(
+        ustar_normalized,
+        domain_mask,
+        smoothing_sigma,
+    )
+    ustar_smooth = _normalize_field(ustar_smooth, domain_mask)
+    field_plot = np.ma.masked_where(~domain_mask, ustar_smooth)
+
+    levels = _levels_from_field(ustar_smooth, domain_mask, contour_count)
+    spline = RectBivariateSpline(
+        y_grid,
+        x_grid,
+        _fill_invalid_with_nearest(ustar_smooth, domain_mask),
+        kx=3,
+        ky=3,
+        s=0.0,
+    )
+
+    fig, ax = plt.subplots(figsize=(7.2, 5.8), constrained_layout=True)
+    contour = ax.contourf(X, Y, field_plot, levels=32, cmap="viridis")
+    ax.contour(
+        X,
+        Y,
+        field_plot,
+        levels=levels,
+        colors="k",
+        linewidths=0.45,
+        alpha=0.55,
+    )
+    fig.colorbar(contour, ax=ax, label="Approximate U*")
+
+    if isinstance(path_points, list):
+        path_list = [np.asarray(path, dtype=float) for path in path_points if len(path) > 0]
+    else:
+        path_array = np.asarray(path_points, dtype=float)
+        path_list = [path_array] if path_array.size > 0 else []
+
+    all_ridge_points = []
+    for path_xy in path_list:
+        ridge_points = _path_contour_intersections(path_xy, spline, levels)
+        if ridge_points.size == 0:
+            continue
+        all_ridge_points.append(ridge_points)
+        smooth_line = _smooth_line_through_points(ridge_points)
+        if smooth_line.size == 0:
+            continue
+
+        ax.plot(
+            smooth_line[:, 0],
+            smooth_line[:, 1],
+            color="#d62728",
+            linewidth=2.4,
+            solid_capstyle="round",
+            zorder=5,
+        )
+
+    if all_ridge_points:
+        ridge_points_array = np.vstack(all_ridge_points)
+        ax.scatter(
+            ridge_points_array[:, 0],
+            ridge_points_array[:, 1],
+            s=30,
+            marker="o",
+            facecolor="#d62728",
+            edgecolor="black",
+            linewidth=0.6,
+            zorder=6,
+        )
+
+    _draw_hole(ax, hole_center, hole_radius)
+
+    if fixed_nodes.size > 0:
+        ax.scatter(
+            nodes[fixed_nodes, 0],
+            nodes[fixed_nodes, 1],
+            marker="s",
+            s=16,
+            facecolor="black",
+            edgecolor="white",
+            linewidth=0.35,
+            zorder=7,
+        )
+    if 0 <= load_node < nodes.shape[0]:
+        ax.scatter(
+            [nodes[load_node, 0]],
+            [nodes[load_node, 1]],
+            marker="o",
+            s=75,
+            facecolor="#ffdd57",
+            edgecolor="black",
+            linewidth=0.9,
+            zorder=8,
+        )
+
+    ax.set_title("U* contour ridge points")
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    ax.set_aspect("equal", adjustable="box")
+    Path(filename).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(filename, dpi=200)
+    plt.close(fig)
+
+
+def plot_ustar_path_raw(
+    nodes: np.ndarray,
+    elements: np.ndarray,
+    ustar: np.ndarray,
+    path_points: list[np.ndarray] | np.ndarray,
+    load_node: int,
+    fixed_dofs: np.ndarray,
+    filename: str,
+    hole_center: tuple[float, float] | None = None,
+    hole_radius: float | None = None,
+) -> None:
+    """Plot the full sampled load path. Kept for debugging old outputs."""
     ustar_plot = np.nan_to_num(ustar, nan=0.0, posinf=0.0, neginf=0.0)
     triangles = _quad_elements_to_triangles(elements)
     triangulation = mtri.Triangulation(nodes[:, 0], nodes[:, 1], triangles)
@@ -1585,10 +1795,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--hole-element",
         choices=("q4", "q8", "plane183"),
-        default="plane183",
+        default=None,
         help=(
-            "Element used for circular-hole plates. 'plane183' is a "
-            "pure-Python Q8 approximation, not a call to Ansys."
+            "Element used for circular-hole plates. Defaults depend on the "
+            "geometry preset. 'plane183' is a pure-Python Q8 approximation, "
+            "not a call to Ansys."
         ),
     )
     parser.add_argument(
@@ -1615,7 +1826,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--path-smoothing-sigma",
         type=float,
-        default=1.2,
+        default=0.5,
         help="Gaussian smoothing sigma for the interpolated U* field.",
     )
     parser.add_argument(
@@ -1681,6 +1892,10 @@ def resolve_geometry_parameters(args: argparse.Namespace) -> dict:
             "hole_radius": hole_radius,
             "hole_radial_layers": hole_radial_layers,
             "hole_circumferential_divisions": hole_circumferential_divisions,
+            "hole_element": _default_if_none(
+                args.hole_element,
+                TEST40_PRESET["hole_element"],
+            ),
         }
 
     L = float(_default_if_none(args.L, 1.0))
@@ -1706,6 +1921,7 @@ def resolve_geometry_parameters(args: argparse.Namespace) -> dict:
             "hole_circumferential_divisions": int(
                 _default_if_none(args.hole_circumferential_divisions, 96)
             ),
+            "hole_element": _default_if_none(args.hole_element, "plane183"),
         }
 
     return {
@@ -1720,6 +1936,7 @@ def resolve_geometry_parameters(args: argparse.Namespace) -> dict:
         "hole_radius": None,
         "hole_radial_layers": None,
         "hole_circumferential_divisions": None,
+        "hole_element": None,
     }
 
 
@@ -1807,7 +2024,7 @@ def main() -> None:
     hole_radius = geometry["hole_radius"]
     mesh_kind = "solid"
     if use_hole:
-        hole_element_order = 1 if args.hole_element == "q4" else 2
+        hole_element_order = 1 if geometry["hole_element"] == "q4" else 2
         mesh_kind = (
             "circular_hole_q4"
             if hole_element_order == 1
@@ -1924,6 +2141,8 @@ def main() -> None:
         ustar_path_plot,
         hole_center,
         hole_radius,
+        args.path_grid_resolution,
+        args.path_smoothing_sigma,
     )
 
     finite_ustar = ustar[np.isfinite(ustar)]
@@ -1944,6 +2163,7 @@ def main() -> None:
             f"{geometry['hole_radial_layers']} / "
             f"{geometry['hole_circumferential_divisions']}"
         )
+        print(f"  Hole element         : {geometry['hole_element']}")
     print(f"  Number of nodes      : {nodes.shape[0]}")
     print(f"  Number of elements   : {elements.shape[0]}")
     print(f"  Load node            : {load_node}")
