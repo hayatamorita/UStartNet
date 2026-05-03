@@ -3,6 +3,10 @@
 Python-only 2D plane-stress FEM code for a rectangular plate and approximate
 U* load-transfer path visualization.
 
+| solid | hole |
+|---|---|
+| <img src="outputs/solid/ustar_path.png" alt="solid U* contour and path" width="420"> | <img src="outputs/hole/ustar_path.png" alt="hole U* contour and path" width="420"> |
+
 ## Structure
 
 ```text
