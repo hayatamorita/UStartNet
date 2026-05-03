@@ -116,6 +116,66 @@ def _ring_point(
     return (1.0 - radial_fraction) * inner_point + radial_fraction * outer_point
 
 
+def _ring_point_from_outer_boundary(
+    center: np.ndarray,
+    hole_radius: float,
+    outer_point: np.ndarray,
+    radial_fraction: float,
+) -> np.ndarray:
+    """Return a radial interpolation point for a fixed outer-boundary point."""
+    direction = np.asarray(outer_point, dtype=float) - center
+    norm = float(np.linalg.norm(direction))
+    if norm <= 1e-14:
+        raise ValueError("Outer boundary point coincides with the hole center.")
+
+    direction /= norm
+    inner_point = center + hole_radius * direction
+    return (1.0 - radial_fraction) * inner_point + radial_fraction * outer_point
+
+
+def _rectangle_boundary_points(L: float, H: float, n_points: int) -> np.ndarray:
+    """Return rectangle boundary points that always include the four corners.
+
+    The older radial mesh used uniformly spaced angles and connected adjacent
+    ray intersections on the outer boundary. For an off-center hole, those rays
+    usually miss the rectangle corners, so the outer polygon cuts across each
+    corner and the visual interpolation mask leaves blank corner regions.
+
+    This boundary sampling keeps the requested circumferential count but places
+    points directly on the four rectangle sides, including all four corners.
+    """
+    if n_points % 4 != 0:
+        raise ValueError("n_points must be divisible by 4.")
+
+    n_per_side = n_points // 4
+    bottom = np.column_stack(
+        [
+            np.linspace(0.0, L, n_per_side, endpoint=False),
+            np.zeros(n_per_side),
+        ]
+    )
+    right = np.column_stack(
+        [
+            np.full(n_per_side, L),
+            np.linspace(0.0, H, n_per_side, endpoint=False),
+        ]
+    )
+    top = np.column_stack(
+        [
+            np.linspace(L, 0.0, n_per_side, endpoint=False),
+            np.full(n_per_side, H),
+        ]
+    )
+    left = np.column_stack(
+        [
+            np.zeros(n_per_side),
+            np.linspace(H, 0.0, n_per_side, endpoint=False),
+        ]
+    )
+
+    return np.vstack([bottom, right, top, left]).astype(float)
+
+
 def create_circular_hole_mesh(
     L: float,
     H: float,
@@ -156,16 +216,18 @@ def create_circular_hole_mesh(
     if element_order not in (1, 2):
         raise ValueError("element_order must be 1 for Q4 or 2 for Q8.")
 
-    angles = np.linspace(0.0, 2.0 * np.pi, n_circumferential, endpoint=False)
-    angle_step = 2.0 * np.pi / n_circumferential
+    outer_points = _rectangle_boundary_points(L, H, n_circumferential)
+    angles = np.unwrap(
+        np.arctan2(outer_points[:, 1] - cy, outer_points[:, 0] - cx)
+    )
 
     nodes = []
     for radial_idx in range(n_radial + 1):
         s = radial_idx / n_radial
         ring = np.array(
             [
-                _ring_point(center, hole_radius, L, H, s, angle)
-                for angle in angles
+                _ring_point_from_outer_boundary(center, hole_radius, outer_point, s)
+                for outer_point in outer_points
             ],
             dtype=float,
         )
@@ -181,8 +243,7 @@ def create_circular_hole_mesh(
     def add_midpoint(
         node_a: int,
         node_b: int,
-        radial_fraction: float,
-        angle: float,
+        point: np.ndarray,
     ) -> int:
         key = tuple(sorted((int(node_a), int(node_b))))
         if key in midpoint_nodes:
@@ -190,9 +251,7 @@ def create_circular_hole_mesh(
 
         node_id = len(nodes)
         midpoint_nodes[key] = node_id
-        nodes.append(
-            _ring_point(center, hole_radius, L, H, radial_fraction, angle).tolist()
-        )
+        nodes.append(np.asarray(point, dtype=float).tolist())
         return node_id
 
     for radial_idx in range(n_radial):
@@ -203,7 +262,10 @@ def create_circular_hole_mesh(
             next_theta_idx = (theta_idx + 1) % n_circumferential
             theta = angles[theta_idx]
             theta_next = angles[next_theta_idx]
-            theta_mid = theta + 0.5 * angle_step
+            theta_mid = 0.5 * (theta + theta_next)
+            outer_point = outer_points[theta_idx]
+            outer_point_next = outer_points[next_theta_idx]
+            outer_point_mid = 0.5 * (outer_point + outer_point_next)
 
             n1 = int(corner_index[radial_idx, theta_idx])
             n2 = int(corner_index[radial_idx + 1, theta_idx])
@@ -214,10 +276,51 @@ def create_circular_hole_mesh(
                 elements.append([n1, n2, n3, n4])
                 continue
 
-            n5 = add_midpoint(n1, n2, s_mid, theta)
-            n6 = add_midpoint(n2, n3, s_outer, theta_mid)
-            n7 = add_midpoint(n3, n4, s_mid, theta_next)
-            n8 = add_midpoint(n4, n1, s_inner, theta_mid)
+            n5 = add_midpoint(
+                n1,
+                n2,
+                _ring_point_from_outer_boundary(
+                    center,
+                    hole_radius,
+                    outer_point,
+                    s_mid,
+                ),
+            )
+            n6 = add_midpoint(
+                n2,
+                n3,
+                _ring_point_from_outer_boundary(
+                    center,
+                    hole_radius,
+                    outer_point_mid,
+                    s_outer,
+                ),
+            )
+            n7 = add_midpoint(
+                n3,
+                n4,
+                _ring_point_from_outer_boundary(
+                    center,
+                    hole_radius,
+                    outer_point_next,
+                    s_mid,
+                ),
+            )
+            n8 = add_midpoint(
+                n4,
+                n1,
+                center + hole_radius * np.array(
+                    [np.cos(theta_mid), np.sin(theta_mid)],
+                    dtype=float,
+                )
+                if radial_idx == 0
+                else _ring_point_from_outer_boundary(
+                    center,
+                    hole_radius,
+                    outer_point_mid,
+                    s_inner,
+                ),
+            )
             elements.append([n1, n2, n3, n4, n5, n6, n7, n8])
 
     return np.asarray(nodes, dtype=float), np.asarray(elements, dtype=int)

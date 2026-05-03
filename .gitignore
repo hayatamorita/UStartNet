@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .pycache_tmp/
 .uv-cache/
+.matplotlib-cache/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
