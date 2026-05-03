@@ -9,4 +9,8 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
-outputs/
+outputs/*
+!outputs/hole/
+!outputs/hole/**
+!outputs/solid/
+!outputs/solid/**

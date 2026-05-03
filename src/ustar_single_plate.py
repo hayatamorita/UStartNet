@@ -30,11 +30,8 @@ from scipy.sparse.linalg import MatrixRankWarning, splu, spsolve
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
 
-# Approximate geometry read from Fig. 13 Test 40 of Zhao et al. (2020).
-# The paper figure shows a homogeneous rectangular plate with one random
-# circular hole. The exact dataset parameter file is not included in the
-# paper, so this preset is a practical initial geometry, not an exact copy.
-TEST40_PRESET = {
+# Default hole calculation used for the current circular-hole plate examples.
+HOLE_PRESET = {
     "L": 35.0,
     "H": 27.0,
     "hole_cx": 20.0,
@@ -44,6 +41,12 @@ TEST40_PRESET = {
     "hole_circumferential_divisions": 80,
     "hole_element": "q4",
 }
+
+# Approximate geometry read from Fig. 13 Test 40 of Zhao et al. (2020).
+# The paper figure shows a homogeneous rectangular plate with one random
+# circular hole. The exact dataset parameter file is not included in the
+# paper, so this preset is a practical initial geometry, not an exact copy.
+TEST40_PRESET = HOLE_PRESET.copy()
 
 
 def create_rect_mesh(L: float, H: float, nx: int, ny: int):
@@ -1323,14 +1326,14 @@ def _path_contour_intersections(
 
 
 def _smooth_line_through_points(points: np.ndarray) -> np.ndarray:
-    """Return a smooth 2D curve through contour-ridge points for plotting."""
+    """Return a smooth 2D curve through ordered points for plotting."""
     points = np.asarray(points, dtype=float)
     if points.shape[0] < 2:
         return np.empty((0, 2), dtype=float)
 
-    ordered = points[np.argsort(points[:, 0])]
+    ordered = points[:, :2]
     if ordered.shape[0] < 4:
-        return ordered[:, :2]
+        return ordered
 
     try:
         tck, _ = splprep(
@@ -1342,7 +1345,52 @@ def _smooth_line_through_points(points: np.ndarray) -> np.ndarray:
         line_x, line_y = splev(sample, tck)
         return np.column_stack([line_x, line_y]).astype(float)
     except ValueError:
-        return ordered[:, :2]
+        return ordered
+
+
+def _line_control_points_with_path_endpoints(
+    path: np.ndarray,
+    contour_points: np.ndarray,
+) -> np.ndarray:
+    """Return ordered line controls including load-side and fixed-side endpoints.
+
+    The plotted red markers remain contour/ridge intersections. The red path
+    line, however, should represent the full traced load path, so it must extend
+    from the load-side path start to the fixed-boundary path end even where no
+    displayed contour level intersects the low-U* region near the fixed edge.
+    """
+    path = np.asarray(path, dtype=float)
+    if path.shape[0] < 2:
+        return np.empty((0, 2), dtype=float)
+
+    controls = [path[0, :2]]
+    if contour_points.size > 0:
+        contour_xy = np.asarray(contour_points[:, :2], dtype=float)
+        distance2 = np.sum(
+            (path[:, None, :2] - contour_xy[None, :, :]) ** 2,
+            axis=2,
+        )
+        order = np.argsort(np.argmin(distance2, axis=0))
+        controls.extend(contour_xy[order])
+    controls.append(path[-1, :2])
+
+    scale = max(
+        float(np.ptp(path[:, 0])),
+        float(np.ptp(path[:, 1])),
+        1.0,
+    )
+    duplicate_tol = 1e-7 * scale
+    unique_controls = []
+    for point in controls:
+        point = np.asarray(point, dtype=float)
+        if (
+            unique_controls
+            and np.linalg.norm(point - unique_controls[-1]) <= duplicate_tol
+        ):
+            continue
+        unique_controls.append(point)
+
+    return np.asarray(unique_controls, dtype=float)
 
 
 def _stack_path_arrays(path_arrays: list[np.ndarray], width: int) -> tuple[np.ndarray, np.ndarray]:
@@ -1513,10 +1561,9 @@ def plot_ustar_path(
 ) -> None:
     """Plot smoothed U* contours with contour-ridge points and smooth paths.
 
-    This is the default load-path visualization. It matches the diagnostic
-    "U* contour ridge points" plot: U* is treated as a continuous scalar field,
-    lightly smoothed, contour levels are drawn, and only the ridge/contour
-    intersection points are connected by a smooth line.
+    This is the default load-path visualization. U* is treated as a continuous
+    scalar field, lightly smoothed, contour levels are drawn, contour-ridge
+    intersection points are marked, and the traced path is drawn through them.
     """
     fixed_nodes = np.unique(np.asarray(fixed_dofs, dtype=int) // 2)
 
@@ -1567,10 +1614,14 @@ def plot_ustar_path(
     all_ridge_points = []
     for path_xy in path_list:
         ridge_points = _path_contour_intersections(path_xy, spline, levels)
-        if ridge_points.size == 0:
-            continue
-        all_ridge_points.append(ridge_points)
-        smooth_line = _smooth_line_through_points(ridge_points)
+        if ridge_points.size > 0:
+            all_ridge_points.append(ridge_points)
+
+        line_controls = _line_control_points_with_path_endpoints(
+            path_xy,
+            ridge_points,
+        )
+        smooth_line = _smooth_line_through_points(line_controls)
         if smooth_line.size == 0:
             continue
 
@@ -1621,7 +1672,7 @@ def plot_ustar_path(
             zorder=8,
         )
 
-    ax.set_title("U* contour ridge points")
+    ax.set_title("U* contour and path")
     ax.set_xlabel("x")
     ax.set_ylabel("y")
     ax.set_aspect("equal", adjustable="box")
@@ -1822,12 +1873,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--geometry-preset",
-        choices=("solid", "central-hole", "test40"),
+        choices=("solid", "hole", "central-hole", "test40"),
         default="solid",
         help=(
-            "Geometry preset. 'test40' approximates Fig. 13 Test 40 from "
-            "Zhao et al. (2020): a 35 x 27 mm plate with an off-center "
-            "circular hole."
+            "Geometry preset. 'hole' runs the current 35 x 27 mm "
+            "off-center circular-hole plate and writes to outputs/hole. "
+            "'test40' keeps the same geometry as a backward-compatible "
+            "Fig. 13 Test 40 label."
         ),
     )
     parser.add_argument(
@@ -1863,7 +1915,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--hole",
         action="store_true",
-        help="Backward-compatible alias for --geometry-preset central-hole.",
+        help="Backward-compatible alias for --geometry-preset hole.",
     )
     parser.add_argument(
         "--hole-radius",
@@ -1959,33 +2011,34 @@ def resolve_geometry_parameters(args: argparse.Namespace) -> dict:
     """Resolve CLI arguments into one concrete geometry configuration."""
     preset = args.geometry_preset
     if args.hole and preset == "solid":
-        preset = "central-hole"
+        preset = "hole"
 
-    if preset == "test40":
-        L = float(_default_if_none(args.L, TEST40_PRESET["L"]))
-        H = float(_default_if_none(args.H, TEST40_PRESET["H"]))
+    if preset in ("hole", "test40"):
+        base_preset = HOLE_PRESET if preset == "hole" else TEST40_PRESET
+        L = float(_default_if_none(args.L, base_preset["L"]))
+        H = float(_default_if_none(args.H, base_preset["H"]))
         hole_center = (
-            float(_default_if_none(args.hole_cx, TEST40_PRESET["hole_cx"])),
-            float(_default_if_none(args.hole_cy, TEST40_PRESET["hole_cy"])),
+            float(_default_if_none(args.hole_cx, base_preset["hole_cx"])),
+            float(_default_if_none(args.hole_cy, base_preset["hole_cy"])),
         )
         hole_radius = float(
-            _default_if_none(args.hole_radius, TEST40_PRESET["hole_radius"])
+            _default_if_none(args.hole_radius, base_preset["hole_radius"])
         )
         hole_radial_layers = int(
             _default_if_none(
                 args.hole_radial_layers,
-                TEST40_PRESET["hole_radial_layers"],
+                base_preset["hole_radial_layers"],
             )
         )
         hole_circumferential_divisions = int(
             _default_if_none(
                 args.hole_circumferential_divisions,
-                TEST40_PRESET["hole_circumferential_divisions"],
+                base_preset["hole_circumferential_divisions"],
             )
         )
         return {
             "preset": preset,
-            "output_case": "test40",
+            "output_case": "hole" if preset == "hole" else "test40",
             "use_hole": True,
             "L": L,
             "H": H,
@@ -1997,7 +2050,7 @@ def resolve_geometry_parameters(args: argparse.Namespace) -> dict:
             "hole_circumferential_divisions": hole_circumferential_divisions,
             "hole_element": _default_if_none(
                 args.hole_element,
-                TEST40_PRESET["hole_element"],
+                base_preset["hole_element"],
             ),
         }
 
